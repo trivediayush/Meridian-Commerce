@@ -1,0 +1,98 @@
+# Production High-Availability PostgreSQL 16 on Kubernetes via CloudNativePG (CNPG)
+# Architecture: 1 Primary + 2 Synchronous/Async Streaming Replicas across 3 AZs,
+# KMS-encrypted gp3 PVCs, PgBouncer connection pooler, and continuous S3 WAL PITR backups via IRSA.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: meridian-pg
+  namespace: meridian-prod
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.6
+
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: false
+
+  postgresql:
+    parameters:
+      max_connections: "200"
+      shared_buffers: "256MB"
+      effective_cache_size: "768MB"
+      wal_level: "logical"
+      log_min_duration_statement: "250ms"
+      ssl_min_protocol_version: "TLSv1.3"
+
+  bootstrap:
+    initdb:
+      database: meridian
+      owner: meridian_app
+      secret:
+        name: meridian-pg-credentials
+      postInitApplicationSQLRefs:
+        configMapRefs:
+          - name: meridian-pg-init-sql
+            key: 001_init_schemas.sql
+
+  storage:
+    storageClass: gp3-encrypted
+    size: 50Gi
+
+  walStorage:
+    storageClass: gp3-encrypted
+    size: 20Gi
+
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2000m"
+      memory: "2Gi"
+
+  monitoring:
+    enablePodMonitor: true
+
+  backup:
+    retentionPolicy: "14d"
+    barmanObjectStore:
+      destinationPath: "s3://meridian-prod-pg-backups/cnpg/"
+      wal:
+        compression: gzip
+        encryption: aws:kms
+      data:
+        compression: gzip
+        encryption: aws:kms
+      # Uses EKS Pod Identity / IRSA ServiceAccount — zero static AWS credentials
+---
+# Automated Nightly Base Backup Schedule (paired with continuous WAL archiving for PITR)
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: meridian-pg-nightly
+  namespace: meridian-prod
+spec:
+  schedule: "0 0 2 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: meridian-pg
+---
+# Built-in PgBouncer Connection Pooler (prevents connection exhaustion during HPA pod spikes)
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: meridian-pg-pooler-rw
+  namespace: meridian-prod
+spec:
+  cluster:
+    name: meridian-pg
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "1000"
+      default_pool_size: "25"

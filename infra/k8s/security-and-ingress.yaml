@@ -1,0 +1,155 @@
+# Zero-Trust Default Deny NetworkPolicy (all pods in meridian-prod isolated by default)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: meridian-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Restrict PostgreSQL 16 (StatefulSet or CloudNativePG) ingress STRICTLY to our 4 microservices
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-from-microservices-only
+  namespace: meridian-prod
+spec:
+  podSelector:
+    matchLabels:
+      tier: database
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["catalog-java", "inventory-python", "orders-node", "payments-go"]
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 443
+---
+# Allow Orders Orchestrator -> Catalog, Inventory, Payments, DNS, and K8s PostgreSQL (5432)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-orders-saga-traffic
+  namespace: meridian-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: orders-node
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: nginx-gateway
+      ports:
+        - protocol: TCP
+          port: 8083
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: catalog-java
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - podSelector:
+            matchLabels:
+              app: inventory-python
+      ports:
+        - protocol: TCP
+          port: 8082
+    - to:
+        - podSelector:
+            matchLabels:
+              app: payments-go
+      ports:
+        - protocol: TCP
+          port: 8084
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: database
+      ports:
+        - protocol: TCP
+          port: 5432
+    - ports:
+        - protocol: UDP
+          port: 53
+---
+# HorizontalPodAutoscaler for Orders Orchestrator
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders-node-hpa
+  namespace: meridian-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders-node
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+# PodDisruptionBudget guaranteeing zero downtime during EKS node upgrades
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders-node-pdb
+  namespace: meridian-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: orders-node
+---
+# AWS Load Balancer Controller Ingress (provisions HTTPS ALB with WAFv2)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: meridian-alb-ingress
+  namespace: meridian-prod
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    alb.ingress.kubernetes.io/wafv2-acl-arn: arn:aws:wafv2:us-east-1:123456789012:regional/webacl/meridian-prod-waf/REPLACE
+spec:
+  rules:
+    - host: api.meridian-commerce.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nginx-gateway
+                port:
+                  number: 8080

@@ -1,0 +1,235 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: meridian-prod
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-java
+  namespace: meridian-prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: catalog-java
+  template:
+    metadata:
+      labels:
+        app: catalog-java
+        tier: backend
+    spec:
+      serviceAccountName: meridian-workload-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: catalog-java
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/meridian/catalog-java:sha-REPLACE
+          ports:
+            - containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: meridian-db-config
+            - secretRef:
+                name: meridian-pg-credentials
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "384Mi"
+            limits:
+              cpu: "1000m"
+              memory: "768Mi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8081
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8081
+            initialDelaySeconds: 35
+            periodSeconds: 15
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-python
+  namespace: meridian-prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inventory-python
+  template:
+    metadata:
+      labels:
+        app: inventory-python
+        tier: backend
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: inventory-python
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/meridian/inventory-python:sha-REPLACE
+          ports:
+            - containerPort: 8082
+          envFrom:
+            - configMapRef:
+                name: meridian-db-config
+            - secretRef:
+                name: meridian-pg-credentials
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "800m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8082
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            periodSeconds: 15
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-node
+  namespace: meridian-prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders-node
+  template:
+    metadata:
+      labels:
+        app: orders-node
+        tier: orchestrator
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: orders-node
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/meridian/orders-node:sha-REPLACE
+          ports:
+            - containerPort: 8083
+          env:
+            - name: CATALOG_SERVICE_URL
+              value: "http://catalog-java:8081"
+            - name: INVENTORY_SERVICE_URL
+              value: "http://inventory-python:8082"
+            - name: PAYMENTS_SERVICE_URL
+              value: "http://payments-go:8084"
+          envFrom:
+            - configMapRef:
+                name: meridian-db-config
+            - secretRef:
+                name: meridian-pg-credentials
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "750m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8083
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-go
+  namespace: meridian-prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: payments-go
+  template:
+    metadata:
+      labels:
+        app: payments-go
+        tier: ledger
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: payments-go
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/meridian/payments-go:sha-REPLACE
+          ports:
+            - containerPort: 8084
+          envFrom:
+            - configMapRef:
+                name: meridian-db-config
+            - secretRef:
+                name: meridian-pg-credentials
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "192Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8084
+            periodSeconds: 10

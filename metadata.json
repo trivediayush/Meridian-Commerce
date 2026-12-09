@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Commerce — Polyglot Microservices & DevSecOps Platform",
+  "description": "Production-grade polyglot microservices platform (Java, Python, Node.js, Go, PostgreSQL) with Nginx, Terraform AWS VPC/ALB/ECS/EKS/RDS, Kubernetes manifests, DevSecOps CI/CD pipeline, and interactive operations console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

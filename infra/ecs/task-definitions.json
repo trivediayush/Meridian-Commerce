@@ -1,0 +1,68 @@
+{
+  "family": "meridian-orders-node-prod",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::123456789012:role/meridian-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::123456789012:role/meridian-orders-task-role",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "containerDefinitions": [
+    {
+      "name": "orders-node",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/meridian/orders-node:sha-REPLACE",
+      "essential": true,
+      "readonlyRootFilesystem": true,
+      "user": "1000:1000",
+      "linuxParameters": {
+        "capabilities": {
+          "drop": ["ALL"]
+        }
+      },
+      "portMappings": [
+        {
+          "containerPort": 8083,
+          "protocol": "tcp",
+          "name": "orders-http"
+        }
+      ],
+      "environment": [
+        { "name": "NODE_ENV", "value": "production" },
+        { "name": "POSTGRES_HOST", "value": "postgres.meridian.local" },
+        { "name": "POSTGRES_DB", "value": "meridian" },
+        { "name": "POSTGRES_SSLMODE", "value": "require" },
+        { "name": "CATALOG_SERVICE_URL", "value": "http://catalog-java.meridian.local:8081" },
+        { "name": "INVENTORY_SERVICE_URL", "value": "http://inventory-python.meridian.local:8082" },
+        { "name": "PAYMENTS_SERVICE_URL", "value": "http://payments-go.meridian.local:8084" }
+      ],
+      "secrets": [
+        {
+          "name": "POSTGRES_USER",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:meridian-pg-credentials:username::"
+        },
+        {
+          "name": "POSTGRES_PASSWORD",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:meridian-pg-credentials:password::"
+        }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -fsS http://127.0.0.1:8083/readyz || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 15
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/meridian-prod/orders-node",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,138 @@
+name: Meridian Production DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write       # Keyless OIDC for AWS IAM & Cosign signing
+  security-events: write
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  # ==========================================================================
+  # GATE 1: SECRET SCANNING (Gitleaks) + SAST (Semgrep) + IaC SCAN (Checkov)
+  # ==========================================================================
+  security-static-gates:
+    name: Secret Scan, SAST & IaC Policy Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Detection
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Semgrep Polyglot SAST (Java, Python, TypeScript, Go)
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: >-
+            p/owasp-top-ten
+            p/java
+            p/python
+            p/javascript
+            p/golang
+            p/dockerfile
+
+      - name: Checkov IaC Security Scan (Terraform, Kubernetes, Dockerfiles)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra/
+          framework: terraform,kubernetes,dockerfile
+          soft_fail: false
+
+  # ==========================================================================
+  # GATE 2: BUILD, SBOM (Syft), CVE SCAN (Trivy), SIGN (Cosign), PUSH TO ECR
+  # ==========================================================================
+  build-scan-sign-push:
+    name: Build, SBOM, Trivy Scan & Cosign Sign (${{ matrix.service }})
+    needs: [security-static-gates]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        service:
+          - catalog-java
+          - inventory-python
+          - orders-node
+          - payments-go
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials via Keyless OIDC
+        if: github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build Immutable Container Image (Git SHA Tag)
+        run: |
+          IMAGE_TAG="${{ env.ECR_REGISTRY }}/meridian/${{ matrix.service }}:sha-${GITHUB_SHA::12}"
+          docker build -t "${IMAGE_TAG}" "./services/${{ matrix.service }}"
+
+      - name: Generate CycloneDX SBOM with Syft
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.ECR_REGISTRY }}/meridian/${{ matrix.service }}:sha-${{ github.sha }}
+          format: cyclonedx-json
+          output-file: sbom-${{ matrix.service }}.cdx.json
+
+      - name: Trivy Container CVE Gate (Fail on HIGH/CRITICAL with fix)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.ECR_REGISTRY }}/meridian/${{ matrix.service }}:sha-${GITHUB_SHA::12}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push to ECR & Sign Image Digest with Cosign OIDC
+        if: github.ref == 'refs/heads/main'
+        run: |
+          aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+          IMAGE="${ECR_REGISTRY}/meridian/${{ matrix.service }}:sha-${GITHUB_SHA::12}"
+          docker push "${IMAGE}"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}")
+          cosign sign --yes "${DIGEST}"
+
+  # ==========================================================================
+  # GATE 3: TERRAFORM PLAN / APPLY + ECS OR EKS PROGRESSIVE ROLLOUT + DAST
+  # ==========================================================================
+  deploy-and-dast:
+    name: Deploy to AWS ECS/EKS & OWASP ZAP DAST Verification
+    needs: [build-scan-sign-push]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rollout New ECS Task Definition (with Circuit Breaker Auto-Rollback)
+        run: |
+          aws ecs update-service \
+            --cluster meridian-prod-cluster \
+            --service orders-node \
+            --force-new-deployment \
+            --deployment-configuration "deploymentCircuitBreaker={enable=true,rollback=true},maximumPercent=200,minimumHealthyPercent=100"
+          aws ecs wait services-stable --cluster meridian-prod-cluster --services orders-node
+
+      - name: OWASP ZAP Baseline DAST Against Staging ALB
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: "https://staging.meridian-commerce.example.com/health"
+          fail_action: true

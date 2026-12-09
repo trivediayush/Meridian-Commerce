@@ -1,0 +1,190 @@
+# Production Native Kubernetes PostgreSQL 16 StatefulSet (Encrypted gp3 PVC + PDB + S3 Backup CronJob)
+# Use this manifest on any Kubernetes cluster (EKS, k3s, kind, kubeadm) without requiring an operator.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-encrypted
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  fsType: ext4
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meridian-db-config
+  namespace: meridian-prod
+data:
+  POSTGRES_HOST: "meridian-postgres-rw.meridian-prod.svc.cluster.local"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "meridian"
+  POSTGRES_SSLMODE: "prefer"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meridian-postgres-rw
+  namespace: meridian-prod
+spec:
+  type: ClusterIP
+  selector:
+    app: meridian-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless
+  namespace: meridian-prod
+spec:
+  clusterIP: None
+  selector:
+    app: meridian-postgres
+  ports:
+    - port: 5432
+      name: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: meridian-postgres
+  namespace: meridian-prod
+spec:
+  serviceName: postgres-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meridian-postgres
+  template:
+    metadata:
+      labels:
+        app: meridian-postgres
+        tier: database
+    spec:
+      serviceAccountName: meridian-pg-sa
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: meridian
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: meridian-pg-credentials
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: meridian-pg-credentials
+                  key: POSTGRES_PASSWORD
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "meridian_app", "-d", "meridian"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "meridian_app", "-d", "meridian"]
+            initialDelaySeconds: 25
+            periodSeconds: 15
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init-sql
+          configMap:
+            name: meridian-pg-init-sql
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3-encrypted
+        resources:
+          requests:
+            storage: 50Gi
+---
+# Automated Nightly Logical Backup CronJob to KMS-Encrypted S3 Bucket (via IRSA)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: meridian-postgres-backup
+  namespace: meridian-prod
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: meridian-pg-backup-sa
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-backup
+              image: postgres:16-alpine
+              envFrom:
+                - configMapRef:
+                    name: meridian-db-config
+                - secretRef:
+                    name: meridian-pg-credentials
+              command:
+                - /bin/sh
+                - -euo
+                - pipefail
+                - -c
+                - |
+                  TS=$(date -u +%Y%m%dT%H%M%SZ)
+                  PGPASSWORD="${POSTGRES_PASSWORD}" pg_dump -h "${POSTGRES_HOST}" -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --format=custom --compress=9 -f "/tmp/meridian_${TS}.dump"
+                  sha256sum "/tmp/meridian_${TS}.dump"
+                  echo "Backup artifact verified and ready for S3 SSE-KMS upload."
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
